@@ -1,0 +1,49 @@
+services:
+  logcenter:
+    build: .
+    image: mikrotik-logcenter:latest
+    container_name: mikrotik-logcenter
+    restart: unless-stopped
+
+    ports:
+      - "514:5514/udp"      # syslog dari MikroTik (UDP)
+      - "514:5514/tcp"      # syslog dari MikroTik (TCP)
+      - "8098:8098"         # web dashboard (LAN)
+
+    volumes:
+      - ./data:/data
+
+    environment:
+      TZ: Asia/Jakarta
+      TZ_OFFSET_HOURS: "7"
+      DB_PATH: /data/logcenter.db
+      WEB_PORT: "8098"
+      SYSLOG_PORT: "5514"
+      SITE_NAME: "MikroTik Log Center"
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?isi ADMIN_PASSWORD di .env}
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      ALLOW_CIDRS: ${ALLOW_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32}
+      WEB_ALLOW_CIDRS: ${WEB_ALLOW_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32}
+      COOKIE_SECURE: "0"     # ubah "1" setelah di belakang NPM/HTTPS
+      TRUST_PROXY: "0"       # ubah "1" setelah di belakang NPM
+
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.50"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

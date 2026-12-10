@@ -1,0 +1,21 @@
+# secrets & runtime state
+.env
+.env.*
+!.env.example
+
+# data / db
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# editor / os
+.DS_Store
+.idea/
+.vscode/
