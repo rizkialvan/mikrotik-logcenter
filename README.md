@@ -8,6 +8,9 @@ siapa, jam berapa, dari IP mana, lewat apa (ssh, api, winbox, web).
 - Menerima syslog **UDP/TCP 514** dari MikroTik, menyimpan ke SQLite.
 - Web dashboard + login di **port 8098**.
 - RAM idle ~6 MB, image ~50 MB. Retensi default 30 hari.
+- **Penelusuran gagal login**: kartu *Gagal 24 jam*, sel *Gagal 24j* per perangkat, dan
+  badge **GAGAL** di *Akses terkini* bisa diklik; halaman `/failures` merangkum semua
+  kegagalan (filter 24 jam/7/30 hari, total, perangkat terdampak, IP paling sering).
 
 ## Deploy
 ```bash

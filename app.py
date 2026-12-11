@@ -416,6 +416,16 @@ ACTION_LABEL = {"in": "MASUK", "out": "KELUAR", "fail": "GAGAL"}
 ACTION_CLASS = {"in": "ok", "out": "out", "fail": "bad"}
 
 
+def _action_badge(action: str, dev_id=None, fail_href: bool = False) -> str:
+    """Badge arah akses; badge GAGAL bisa diklik ke riwayat gagal perangkat."""
+    cls = ACTION_CLASS.get(action, "")
+    label = ACTION_LABEL.get(action, action)
+    if fail_href and action == "fail" and dev_id:
+        return (f"<a class='badge {cls}' href='/device/{dev_id}?dir=fail&hours=24' "
+                f"title='Lihat akses gagal perangkat ini'>{label} &rsaquo;</a>")
+    return f"<span class='badge {cls}'>{label}</span>"
+
+
 CSS = """
 :root{--bg:#0e1116;--panel:#161b22;--line:#232a35;--txt:#e6edf3;--dim:#8b949e;
 --ok:#3fb950;--bad:#f85149;--warn:#d29922;--acc:#58a6ff}
@@ -457,6 +467,11 @@ tbody tr:hover{background:#1b2028}
 .badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;font-weight:600;
 border:1px solid currentColor}
 .badge.ok{color:var(--ok)}.badge.out{color:var(--warn)}.badge.bad{color:var(--bad)}
+a.badge{text-decoration:none}a.badge:hover{text-decoration:underline}
+a.card-link{display:block;color:inherit;text-decoration:none}
+a.card-link:hover{border-color:#1f6feb66;background:#1b2028}
+.card .v.v-sm{font-size:16px;line-height:1.4}
+a.v-fail{border-bottom:1px dashed currentColor}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px}
 .dim{color:var(--dim)}
 .filters{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
@@ -530,7 +545,7 @@ def layout(title: str, body: str, user: str = "", refresh: int = 0, csrf: str = 
         head_right = (f'<input type="checkbox" id="nav-toggle" class="nav-toggle">'
                       f'<label class="hamburger" for="nav-toggle" aria-label="Menu">&#9776;</label>'
                       f'<nav class="menu"><span class="who">{esc(user)}</span>'
-                      f'<a href="/">Beranda</a><a href="/account">Akun</a>'
+                      f'<a href="/">Beranda</a><a href="/failures">Gagal</a><a href="/account">Akun</a>'
                       f'<form method="post" action="/logout">'
                       f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
                       f'<button type="submit" class="aslink">Keluar</button></form></nav>')
@@ -574,13 +589,20 @@ def login_page(error: str = "", pre_csrf: str = "", username: str = "",
 <link rel="stylesheet" href="/static/app.css?v={CSS_VER}"></head><body>{body}</body></html>"""
 
 
+def _fail_link(dev_id, n_fail: int) -> str:
+    """Sel 'Gagal 24j' bisa diklik → riwayat perangkat difilter ke gagal."""
+    if not n_fail:
+        return "0"
+    return (f"<a class='v-fail' href='/device/{dev_id}?dir=fail&hours=24' "
+            f"title='Lihat {n_fail} akses gagal 24 jam terakhir'>{n_fail}</a>")
+
+
 def dashboard(body_rows: list, devices: list, stats: dict) -> str:
     if body_rows:
         rows = "".join(
             f"<tr><td class='mono' data-label='Waktu'>{esc(fmt_ts(r['ts']))}</td>"
             f"<td data-label='Perangkat'><a href='/device/{r['dev_id']}'>{esc(r['identity'])}</a></td>"
-            f"<td data-label='Arah'><span class='badge {ACTION_CLASS[r['action']]}'>"
-            f"{ACTION_LABEL[r['action']]}</span></td>"
+            f"<td data-label='Arah'>{_action_badge(r['action'], r['dev_id'], fail_href=True)}</td>"
             f"<td data-label='User'>{esc(r['user'])}</td>"
             f"<td class='mono' data-label='IP'>{esc(r['src'] or '-')}</td>"
             f"<td data-label='Via'>{esc(r['method'])}</td></tr>"
@@ -598,7 +620,8 @@ def dashboard(body_rows: list, devices: list, stats: dict) -> str:
             f"<td class='mono' data-label='IP sumber'>{esc(d['ip'] or '-')}</td>"
             f"<td data-label='Masuk 24j'>{d['n_in']}</td>"
             f"<td data-label='Keluar 24j'>{d['n_out']}</td>"
-            f"<td class='{'v-fail' if d['n_fail'] else ''}' data-label='Gagal 24j'>{d['n_fail']}</td>"
+            f"<td class='{'v-fail' if d['n_fail'] else ''}' data-label='Gagal 24j'>"
+            f"{_fail_link(d['id'], d['n_fail'])}</td>"
             f"<td class='dim' data-label='Terakhir'>{esc(ago(d['last_seen']))}</td></tr>"
             for d in devices)
         dtable = f"<div class='tw'><table class='mobile-cards'><thead><tr><th>Perangkat</th>" \
@@ -611,12 +634,66 @@ def dashboard(body_rows: list, devices: list, stats: dict) -> str:
 <div class="card"><div class="k">Total perangkat</div><div class="v">{stats['devices']}</div></div>
 <div class="card"><div class="k">Aktif 24 jam</div><div class="v">{stats['active']}</div></div>
 <div class="card"><div class="k">Masuk 24 jam</div><div class="v">{stats['n_in']}</div></div>
-<div class="card"><div class="k">Gagal 24 jam</div>
-<div class="v {'bad' if stats['n_fail'] else ''}">{stats['n_fail']}</div></div>
+<a class="card card-link" href="/failures?hours=24" title="Lihat daftar akses gagal">
+<div class="k">Gagal 24 jam &rsaquo;</div>
+<div class="v {'bad' if stats['n_fail'] else ''}">{stats['n_fail']}</div></a>
 </div>"""
     return layout("Beranda", cards + "<h1>Perangkat dipantau</h1>" + dtable +
                   "<h2>Akses terkini</h2>" + latest, user=stats["user"],
                   refresh=30, csrf=stats["csrf"])
+
+
+def failures_page(rows, per_dev, hours, page, total, stats, csrf) -> str:
+    if rows:
+        body = "".join(
+            f"<tr><td class='mono' data-label='Waktu'>{esc(fmt_ts(r['ts'], full=True))}</td>"
+            f"<td data-label='Perangkat'><a href='/device/{r['dev_id']}?dir=fail&hours={hours}'>"
+            f"{esc(r['identity'])}</a></td>"
+            f"<td data-label='User'>{esc(r['user'] or '-')}</td>"
+            f"<td class='mono' data-label='IP'>{esc(r['src'] or '-')}</td>"
+            f"<td data-label='Via'>{esc(r['method'])}</td></tr>" for r in rows)
+        table = f"<div class='tw'><table class='mobile-cards'><thead><tr><th>Waktu</th>" \
+                f"<th>Perangkat</th><th>User</th><th>IP</th><th>Via</th></tr></thead>" \
+                f"<tbody>{body}</tbody></table></div>"
+    else:
+        table = ("<div class='empty'>Tidak ada akses gagal pada rentang ini.</div>")
+
+    def flt(label, val):
+        on = " on" if hours == val else ""
+        return f"<a class='{on.strip()}' href='/failures?hours={val}'>{label}</a>"
+
+    filters = flt("24 jam", 24) + flt("7 hari", 168) + flt("30 hari", 720)
+
+    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    nav = ""
+    if pages > 1:
+        prev = (f"<a href='/failures?hours={hours}&page={page - 1}'>&laquo; sebelumnya</a>"
+                if page > 1 else "<span class='dim'>&laquo; sebelumnya</span>")
+        nxt = (f"<a href='/failures?hours={hours}&page={page + 1}'>berikutnya &raquo;</a>"
+               if page < pages else "<span class='dim'>berikutnya &raquo;</span>")
+        nav = f"<div class='filters'>{prev}<span class='dim'>hal {page}/{pages} · " \
+              f"{total} baris</span>{nxt}</div>"
+
+    top_ip = "-"
+    if stats.get("top_ip"):
+        top_ip = (f"<span class='v-mono'>{esc(stats['top_ip']['src'])}</span>"
+                  f" <span class='dim'>({stats['top_ip']['n']}x)</span>")
+    chips = ""
+    if per_dev:
+        chips = "<div class='filters'>" + "".join(
+            f"<a href='/device/{d['id']}?dir=fail&hours={hours}'>{esc(d['identity'])}"
+            f" <span class='dim'>· {d['n']}</span></a>" for d in per_dev) + "</div>"
+
+    head = f"""<h1>Login gagal</h1>
+<div class="cards">
+<div class="card"><div class="k">Total gagal</div><div class="v bad">{stats['total']}</div></div>
+<div class="card"><div class="k">Perangkat terdampak</div><div class="v">{stats['devices']}</div></div>
+<div class="card"><div class="k">IP paling sering</div><div class="v v-sm">{top_ip}</div></div>
+</div>
+<div class="dim">Klik nama perangkat (atau chip di bawah) untuk riwayat lengkapnya.</div>
+<div class="filters">{filters}</div>{chips}"""
+    return layout("Login gagal", head + "<h2>Daftar akses gagal</h2>" + table + nav,
+                  refresh=60, csrf=csrf)
 
 
 def device_page(dev, rows, counts, flt: str, hours: int, page: int, total: int,
@@ -909,6 +986,8 @@ class App(BaseHTTPRequestHandler):
             return
         if path == "/":
             self._render_dashboard()
+        elif path == "/failures":
+            self._render_failures(query)
         elif path.startswith("/device/"):
             dev_id = path[len("/device/"):].strip("/")
             if not dev_id.isdigit():
@@ -950,6 +1029,42 @@ class App(BaseHTTPRequestHandler):
             "csrf": self.session()["csrf"],
         }
         self._html(200, dashboard(latest, devices, stats))
+
+    def _render_failures(self, query: dict):
+        c = conn()
+        try:
+            hours = int(query.get("hours", ["24"])[0])
+        except ValueError:
+            hours = 24
+        hours = hours if hours in (24, 168, 720) else 24
+        try:
+            page = max(1, int(query.get("page", ["1"])[0]))
+        except ValueError:
+            page = 1
+
+        since = int(time.time()) - hours * 3600
+        where = "e.action='fail' AND e.ts>=?"
+        total = c.execute(f"SELECT COUNT(*) n FROM events e WHERE {where}",
+                          (since,)).fetchone()["n"]
+        rows = c.execute(
+            "SELECT e.ts, e.dev_id, e.user, e.src, e.method, d.identity"
+            " FROM events e JOIN devices d ON d.id=e.dev_id"
+            f" WHERE {where} ORDER BY e.ts DESC, e.id DESC LIMIT ? OFFSET ?",
+            (since, PAGE_SIZE, (page - 1) * PAGE_SIZE)).fetchall()
+        per_dev = c.execute(
+            "SELECT d.id, d.identity, COUNT(*) n FROM events e"
+            " JOIN devices d ON d.id=e.dev_id"
+            f" WHERE {where} GROUP BY d.id ORDER BY n DESC LIMIT 12",
+            (since,)).fetchall()
+        n_dev = c.execute(f"SELECT COUNT(DISTINCT e.dev_id) n FROM events e WHERE {where}",
+                          (since,)).fetchone()["n"]
+        top_ip = c.execute(
+            f"SELECT e.src, COUNT(*) n FROM events e WHERE {where}"
+            " AND e.src IS NOT NULL AND e.src<>''"
+            " GROUP BY e.src ORDER BY n DESC LIMIT 1", (since,)).fetchone()
+        stats = {"total": total, "devices": n_dev, "top_ip": top_ip}
+        self._html(200, failures_page(rows, per_dev, hours, page, total, stats,
+                                      self.session()["csrf"]))
 
     def _render_device(self, dev_id: int, query: dict):
         c = conn()
