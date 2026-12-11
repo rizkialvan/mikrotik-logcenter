@@ -11,6 +11,16 @@ siapa, jam berapa, dari IP mana, lewat apa (ssh, api, winbox, web).
 - **Penelusuran gagal login**: kartu *Gagal 24 jam*, sel *Gagal 24j* per perangkat, dan
   badge **GAGAL** di *Akses terkini* bisa diklik; halaman `/failures` merangkum semua
   kegagalan (filter 24 jam/7/30 hari, total, perangkat terdampak, IP paling sering).
+- **Halaman `/logs`**: seluruh log dengan filter arah/periode, **pencarian** (perangkat,
+  user, IP, via) dan **pengurutan** — klik judul kolom di desktop, atau pakai kontrol
+  *Urutkan* di HP (header tabel disembunyikan pada layar kecil).
+- **Menu hamburger** di semua halaman dan semua ukuran layar; tidak ada JS (CSP
+  `default-src 'none'`), murni CSS `:checked`.
+- **Anti-spam log API**: klien poller (API RouterOS) login/logout tiap beberapa detik dan
+  membanjiri log. Ingest menyimpan maksimal satu baris `in`/`out` per metode per jendela
+  `NOISY_DEDUPE_SECONDS` (default 900 s) untuk metode di `NOISY_METHODS` (default `api`);
+  baris `fail` selalu disimpan. Untuk merapikan data lama:
+  `docker compose exec logcenter python /app/app.py dedupe-noise`.
 
 ## Deploy
 ```bash

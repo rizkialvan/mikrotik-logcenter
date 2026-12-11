@@ -52,6 +52,12 @@ MAX_LOGIN_LEN = 64
 MAX_PW_LEN = 200
 PAGE_SIZE = 50
 
+# Anti-spam: klien API (monitoring/poller) login-logout tiap beberapa detik.
+# Simpan paling banyak satu baris per jendela waktu per perangkat+user+IP+aksi.
+NOISY_METHODS = tuple(m.strip().lower()
+                      for m in os.environ.get("NOISY_METHODS", "api").split(",") if m.strip())
+NOISY_DEDUPE_SECONDS = max(0, int(os.environ.get("NOISY_DEDUPE_SECONDS", "900")))
+
 
 def _cidrs(env_name: str, default: str):
     raw = os.environ.get(env_name, default)
@@ -280,10 +286,21 @@ def store_event(ev: dict, sender_ip: str):
             "INSERT INTO devices(identity, ip, note, created_at, last_seen) VALUES(?,?,?,?,?)",
             (ident, sender_ip, "", now, now))
         dev_id = cur.lastrowid
+    user = (ev["user"] or "")[:64]
+    src = (ev["src"] or "")[:64]
+    method = (ev["method"] or "")[:32]
+    if (NOISY_DEDUPE_SECONDS and ev["action"] in ("in", "out")
+            and method.lower() in NOISY_METHODS):
+        dup = c.execute(
+            "SELECT 1 FROM events WHERE dev_id=? AND action=? AND method=?"
+            " AND COALESCE(user,'')=? AND COALESCE(src,'')=? AND ts>=? LIMIT 1",
+            (dev_id, ev["action"], method, user, src,
+             ts - NOISY_DEDUPE_SECONDS)).fetchone()
+        if dup:
+            return
     c.execute("INSERT INTO events(ts, dev_id, user, src, method, action, message) "
               "VALUES(?,?,?,?,?,?,?)",
-              (ts, dev_id, (ev["user"] or "")[:64], (ev["src"] or "")[:64],
-               (ev["method"] or "")[:32], ev["action"], ev["message"]))
+              (ts, dev_id, user, src, method, ev["action"], ev["message"]))
 
 
 RE_PRI_START = re.compile(rb"<\d{1,3}>")
@@ -412,6 +429,65 @@ def esc(value) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
+SORT_ARROW = {"asc": "▲", "desc": "▼"}
+
+
+def _qs(**kw) -> str:
+    """Query string helper: lewati nilai kosong dan escape nilai."""
+    parts = []
+    for key, val in kw.items():
+        if val in (None, ""):
+            continue
+        parts.append(f"{key}={urllib.parse.quote(str(val), safe='')}")
+    return "&".join(parts)
+
+
+def _search_clause(q: str, cols) -> tuple:
+    """LIKE aman (escape %/_/\\\\) untuk pencarian bebas di beberapa kolom."""
+    if not q:
+        return "", []
+    pat = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    part = "(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in cols) + ")"
+    return " AND " + part, [pat] * len(cols)
+
+
+def _sort_cols(query, mapping, default="ts") -> tuple:
+    """Kembalikan (nama kolom logis, arah, ekspresi SQL) — ekspresi selalu dari whitelist."""
+    sort = (query.get("sort", [default])[0] or default).lower()
+    if sort not in mapping:
+        sort = default
+    order = (query.get("order", ["desc"])[0] or "desc").lower()
+    if order not in ("asc", "desc"):
+        order = "desc"
+    return sort, order, mapping[sort]
+
+
+def _th(label, key, sort, order, base, params) -> str:
+    """Header kolom yang bisa diklik untuk mengurutkan (toggle asc/desc)."""
+    nxt = "asc" if (sort == key and order == "desc") else "desc"
+    p = dict(params)
+    p.update(sort=key, order=nxt)
+    cls = " class='sorted'" if sort == key else ""
+    arrow = f"<span class='arrow'>{SORT_ARROW[order]}</span>" if sort == key else ""
+    return f"<th{cls}><a href='{base}?{_qs(**p)}'>{label}{arrow}</a></th>"
+
+
+def _sort_bar(base, params, sort, order, fields) -> str:
+    """Kontrol urutkan untuk HP (header tabel tersembunyi di layar kecil)."""
+    opts = "".join(f"<option value='{k}'{' selected' if k == sort else ''}>{v}</option>"
+                   for k, v in fields)
+    hidden = "".join(f"<input type='hidden' name='{k}' value='{esc(v)}'>"
+                     for k, v in params.items() if v not in (None, ""))
+    asc_sel = " selected" if order == "asc" else ""
+    desc_sel = "" if order == "asc" else " selected"
+    return (f"<form class='searchbar sortbar' method='get' action='{base}'>{hidden}"
+            f"<select name='sort' aria-label='Urutkan kolom'>{opts}</select>"
+            f"<select name='order' aria-label='Arah urutan'>"
+            f"<option value='desc'{desc_sel}>Turun</option>"
+            f"<option value='asc'{asc_sel}>Naik</option></select>"
+            f"<button type='submit'>Urutkan</button></form>")
+
+
 ACTION_LABEL = {"in": "MASUK", "out": "KELUAR", "fail": "GAGAL"}
 ACTION_CLASS = {"in": "ok", "out": "out", "fail": "bad"}
 
@@ -439,17 +515,35 @@ position:sticky;top:0;z-index:10}
 .brand{font-weight:600;letter-spacing:.2px;white-space:nowrap}
 .brand span{color:var(--dim);font-weight:400;margin-left:6px;font-size:12px}
 .nav-toggle{display:none}
-.hamburger{display:none;align-items:center;justify-content:center;width:40px;height:36px;
+.hamburger{display:inline-flex;align-items:center;justify-content:center;width:40px;height:36px;
 border:1px solid var(--line);border-radius:9px;font-size:18px;line-height:1;cursor:pointer;
 color:var(--txt);user-select:none}
 .hamburger:active{background:#1b2028}
-.menu{display:flex;align-items:center;gap:16px}
-.menu a,.menu .aslink{color:var(--acc);font-size:14px}
-.menu .who{color:var(--dim);font-size:13px}
+/* menu SELALU hamburger: konsisten di semua halaman & lebar layar */
+.menu{display:none;position:absolute;right:12px;top:calc(100% + 6px);flex-direction:column;
+align-items:stretch;gap:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;
+padding:6px;min-width:210px;box-shadow:0 10px 24px #00000066;z-index:30}
+.nav-toggle:checked ~ .menu{display:flex}
+.menu .who{padding:8px 12px;border-bottom:1px solid var(--line);margin-bottom:4px;font-size:12px;
+color:var(--dim)}
+.menu a,.menu .aslink{color:var(--acc);font-size:14.5px}
 /* form logout jangan mewarisi style form utama (border/kotak) */
-.menu form{display:inline;margin:0;padding:0;background:none;border:0;max-width:none}
+.menu form{display:block;width:100%;margin:0;padding:0;background:none;border:0;max-width:none}
 .menu button.aslink{background:none;border:0;padding:0;margin:0;font:inherit;
 color:var(--acc);cursor:pointer;text-align:left;width:auto}
+.menu a,.menu button.aslink{display:block;width:100%;padding:10px 12px;border-radius:8px}
+.menu a:hover,.menu button.aslink:hover{background:#1b2028;text-decoration:none}
+.menu a:active,.menu button.aslink:active{background:#1b2028}
+.searchbar{display:flex;gap:8px;margin:10px 0;max-width:none;background:none;border:0;padding:0}
+.searchbar input[type=search]{flex:1;min-width:0}
+.searchbar button{margin:0;white-space:nowrap}
+.searchbar select{width:auto;flex:0 0 auto;padding:9px 8px;background:#0d1117;
+border:1px solid var(--line);border-radius:8px;color:var(--txt);font-size:13.5px}
+.sortbar{display:none}
+th a{color:inherit;text-decoration:none}
+th a:hover{color:var(--acc);text-decoration:none}
+th.sorted a{color:var(--acc)}
+th .arrow{font-size:9px;vertical-align:middle;margin-left:2px}
 .wrap{max-width:1080px;margin:0 auto;padding:16px}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
@@ -498,15 +592,9 @@ border-radius:8px;margin-bottom:12px;font-size:13px}
  .card{padding:10px}
  .card .v{font-size:21px}
  .brand span{display:none}
- .hamburger{display:inline-flex}
- .menu{display:none;position:absolute;left:0;right:0;top:100%;flex-direction:column;
-  align-items:stretch;gap:0;background:var(--panel);border-bottom:1px solid var(--line);
-  padding:6px;box-shadow:0 10px 24px #00000066}
- .nav-toggle:checked ~ .menu{display:flex}
- .menu .who{padding:8px 12px;border-bottom:1px solid var(--line);margin-bottom:4px;font-size:12px}
- .menu form{display:block;width:100%}
- .menu a,.menu button.aslink{display:block;width:100%;padding:11px 12px;border-radius:8px;font-size:15px}
- .menu a:active,.menu button.aslink:active{background:#1b2028}
+ .menu{left:12px;right:12px;min-width:0}
+ .sortbar{display:flex}
+ .sorthelp{display:none}
  /* tabel -> kartu bertumpuk, tanpa scroll horizontal */
  .tw{overflow:visible}
  table.mobile-cards{background:none;border:0;border-radius:0}
@@ -545,7 +633,8 @@ def layout(title: str, body: str, user: str = "", refresh: int = 0, csrf: str = 
         head_right = (f'<input type="checkbox" id="nav-toggle" class="nav-toggle">'
                       f'<label class="hamburger" for="nav-toggle" aria-label="Menu">&#9776;</label>'
                       f'<nav class="menu"><span class="who">{esc(user)}</span>'
-                      f'<a href="/">Beranda</a><a href="/failures">Gagal</a><a href="/account">Akun</a>'
+                      f'<a href="/">Beranda</a><a href="/logs">Semua log</a><a href="/failures">Gagal</a>'
+                      f'<a href="/account">Akun</a>'
                       f'<form method="post" action="/logout">'
                       f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
                       f'<button type="submit" class="aslink">Keluar</button></form></nav>')
@@ -639,11 +728,15 @@ def dashboard(body_rows: list, devices: list, stats: dict) -> str:
 <div class="v {'bad' if stats['n_fail'] else ''}">{stats['n_fail']}</div></a>
 </div>"""
     return layout("Beranda", cards + "<h1>Perangkat dipantau</h1>" + dtable +
-                  "<h2>Akses terkini</h2>" + latest, user=stats["user"],
-                  refresh=30, csrf=stats["csrf"])
+                  "<h2>Akses terkini</h2>" + latest +
+                  "<div class='filters'><a href='/logs'>Lihat semua log &rsaquo;</a></div>",
+                  user=stats["user"], refresh=30, csrf=stats["csrf"])
 
 
-def failures_page(rows, per_dev, hours, page, total, stats, csrf) -> str:
+def failures_page(rows, per_dev, hours, page, total, stats, csrf, user,
+                  q: str = "", sort: str = "ts", order: str = "desc") -> str:
+    base = "/failures"
+    params = {"hours": hours, "q": q}
     if rows:
         body = "".join(
             f"<tr><td class='mono' data-label='Waktu'>{esc(fmt_ts(r['ts'], full=True))}</td>"
@@ -652,27 +745,45 @@ def failures_page(rows, per_dev, hours, page, total, stats, csrf) -> str:
             f"<td data-label='User'>{esc(r['user'] or '-')}</td>"
             f"<td class='mono' data-label='IP'>{esc(r['src'] or '-')}</td>"
             f"<td data-label='Via'>{esc(r['method'])}</td></tr>" for r in rows)
-        table = f"<div class='tw'><table class='mobile-cards'><thead><tr><th>Waktu</th>" \
-                f"<th>Perangkat</th><th>User</th><th>IP</th><th>Via</th></tr></thead>" \
-                f"<tbody>{body}</tbody></table></div>"
+        table = f"<div class='tw'><table class='mobile-cards'><thead><tr>" \
+                f"{_th('Waktu', 'ts', sort, order, base, params)}" \
+                f"{_th('Perangkat', 'device', sort, order, base, params)}" \
+                f"{_th('User', 'user', sort, order, base, params)}" \
+                f"{_th('IP', 'src', sort, order, base, params)}" \
+                f"{_th('Via', 'method', sort, order, base, params)}" \
+                f"</tr></thead><tbody>{body}</tbody></table></div>"
     else:
-        table = ("<div class='empty'>Tidak ada akses gagal pada rentang ini.</div>")
+        table = ("<div class='empty'>Tidak ada akses gagal pada filter/pencarian ini.</div>")
 
     def flt(label, val):
         on = " on" if hours == val else ""
-        return f"<a class='{on.strip()}' href='/failures?hours={val}'>{label}</a>"
+        return f"<a class='{on.strip()}' href='{base}?{_qs(**dict(params, hours=val))}'>{label}</a>"
 
     filters = flt("24 jam", 24) + flt("7 hari", 168) + flt("30 hari", 720)
 
+    search = (f"<form class='searchbar' method='get' action='{base}'>"
+              f"<input type='hidden' name='hours' value='{hours}'>"
+              f"<input type='search' name='q' value='{esc(q)}' maxlength='80' "
+              f"placeholder='Cari perangkat, user, IP, atau via'>"
+              f"<button type='submit'>Cari</button></form>")
+
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     nav = ""
+    pp = dict(params, sort=sort, order=order)
     if pages > 1:
-        prev = (f"<a href='/failures?hours={hours}&page={page - 1}'>&laquo; sebelumnya</a>"
+        prev = (f"<a href='{base}?{_qs(**dict(pp, page=page - 1))}'>&laquo; sebelumnya</a>"
                 if page > 1 else "<span class='dim'>&laquo; sebelumnya</span>")
-        nxt = (f"<a href='/failures?hours={hours}&page={page + 1}'>berikutnya &raquo;</a>"
+        nxt = (f"<a href='{base}?{_qs(**dict(pp, page=page + 1))}'>berikutnya &raquo;</a>"
                if page < pages else "<span class='dim'>berikutnya &raquo;</span>")
         nav = f"<div class='filters'>{prev}<span class='dim'>hal {page}/{pages} · " \
               f"{total} baris</span>{nxt}</div>"
+    elif total:
+        nav = f"<div class='filters'><span class='dim'>{total} baris</span></div>"
+
+    hint = ""
+    if q:
+        hint = (f"<div class='note'>Hasil pencarian untuk <b>{esc(q)}</b> — "
+                f"<a href='{base}?{_qs(**params)}'>hapus pencarian</a></div>")
 
     top_ip = "-"
     if stats.get("top_ip"):
@@ -684,6 +795,9 @@ def failures_page(rows, per_dev, hours, page, total, stats, csrf) -> str:
             f"<a href='/device/{d['id']}?dir=fail&hours={hours}'>{esc(d['identity'])}"
             f" <span class='dim'>· {d['n']}</span></a>" for d in per_dev) + "</div>"
 
+    sortbar = _sort_bar(base, params, sort, order,
+                        [("ts", "Waktu"), ("device", "Perangkat"), ("user", "User"),
+                         ("src", "IP"), ("method", "Via")])
     head = f"""<h1>Login gagal</h1>
 <div class="cards">
 <div class="card"><div class="k">Total gagal</div><div class="v bad">{stats['total']}</div></div>
@@ -691,47 +805,148 @@ def failures_page(rows, per_dev, hours, page, total, stats, csrf) -> str:
 <div class="card"><div class="k">IP paling sering</div><div class="v v-sm">{top_ip}</div></div>
 </div>
 <div class="dim">Klik nama perangkat (atau chip di bawah) untuk riwayat lengkapnya.</div>
-<div class="filters">{filters}</div>{chips}"""
+<div class="filters">{filters}</div>{search}{sortbar}{hint}{chips}"""
     return layout("Login gagal", head + "<h2>Daftar akses gagal</h2>" + table + nav,
-                  refresh=60, csrf=csrf)
+                  refresh=60, csrf=csrf, user=user)
+
+
+def logs_page(rows, hours, page, total, stats, csrf, user, flt: str = "all",
+              q: str = "", sort: str = "ts", order: str = "desc") -> str:
+    base = "/logs"
+    params = {"dir": flt, "hours": hours, "q": q}
+    if rows:
+        body = "".join(
+            f"<tr><td class='mono' data-label='Waktu'>{esc(fmt_ts(r['ts'], full=True))}</td>"
+            f"<td data-label='Perangkat'><a href='/device/{r['dev_id']}'>"
+            f"{esc(r['identity'])}</a></td>"
+            f"<td data-label='Arah'><span class='badge {ACTION_CLASS[r['action']]}'>"
+            f"{ACTION_LABEL[r['action']]}</span></td>"
+            f"<td data-label='User'>{esc(r['user'] or '-')}</td>"
+            f"<td class='mono' data-label='IP'>{esc(r['src'] or '-')}</td>"
+            f"<td data-label='Via'>{esc(r['method'])}</td></tr>" for r in rows)
+        table = f"<div class='tw'><table class='mobile-cards'><thead><tr>" \
+                f"{_th('Waktu', 'ts', sort, order, base, params)}" \
+                f"{_th('Perangkat', 'device', sort, order, base, params)}" \
+                f"{_th('Arah', 'action', sort, order, base, params)}" \
+                f"{_th('User', 'user', sort, order, base, params)}" \
+                f"{_th('IP', 'src', sort, order, base, params)}" \
+                f"{_th('Via', 'method', sort, order, base, params)}" \
+                f"</tr></thead><tbody>{body}</tbody></table></div>"
+    else:
+        table = "<div class='empty'>Tidak ada log untuk filter/pencarian ini.</div>"
+
+    def flt_link(label, key, val):
+        on = " on" if (key == "dir" and flt == val) or (key == "hours" and hours == val) else ""
+        p = dict(params)
+        p[key] = val
+        return f"<a class='{on.strip()}' href='{base}?{_qs(**p)}'>{label}</a>"
+
+    filters = (flt_link("Semua", "dir", "all") + flt_link("Masuk", "dir", "in") +
+               flt_link("Keluar", "dir", "out") + flt_link("Gagal", "dir", "fail") +
+               flt_link("24 jam", "hours", 24) + flt_link("7 hari", "hours", 168) +
+               flt_link("30 hari", "hours", 720))
+    search = (f"<form class='searchbar' method='get' action='{base}'>"
+              f"<input type='hidden' name='dir' value='{esc(flt)}'>"
+              f"<input type='hidden' name='hours' value='{hours}'>"
+              f"<input type='search' name='q' value='{esc(q)}' maxlength='80' "
+              f"placeholder='Cari perangkat, user, IP, atau via'>"
+              f"<button type='submit'>Cari</button></form>")
+
+    pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+    nav = ""
+    pp = dict(params, sort=sort, order=order)
+    if pages > 1:
+        prev = (f"<a href='{base}?{_qs(**dict(pp, page=page - 1))}'>&laquo; sebelumnya</a>"
+                if page > 1 else "<span class='dim'>&laquo; sebelumnya</span>")
+        nxt = (f"<a href='{base}?{_qs(**dict(pp, page=page + 1))}'>berikutnya &raquo;</a>"
+               if page < pages else "<span class='dim'>berikutnya &raquo;</span>")
+        nav = f"<div class='filters'>{prev}<span class='dim'>hal {page}/{pages} · " \
+              f"{total} baris</span>{nxt}</div>"
+    elif total:
+        nav = f"<div class='filters'><span class='dim'>{total} baris</span></div>"
+
+    hint = ""
+    if q:
+        hint = (f"<div class='note'>Hasil pencarian untuk <b>{esc(q)}</b> — "
+                f"<a href='{base}?{_qs(**dict(params, dir=flt, hours=hours))}'>"
+                f"hapus pencarian</a></div>")
+
+    sortbar = _sort_bar(base, params, sort, order,
+                        [("ts", "Waktu"), ("device", "Perangkat"), ("action", "Arah"),
+                         ("user", "User"), ("src", "IP"), ("method", "Via")])
+    head = f"""<h1>Semua log akses</h1>
+<div class="cards">
+<div class="card"><div class="k">Total baris</div><div class="v">{stats['total']}</div></div>
+<div class="card"><div class="k">Masuk</div><div class="v">{stats['in']}</div></div>
+<div class="card"><div class="k">Keluar</div><div class="v">{stats['out']}</div></div>
+<div class="card"><div class="k">Gagal</div>
+<div class="v {'bad' if stats['fail'] else ''}">{stats['fail']}</div></div>
+</div>
+<div class="dim sorthelp">Klik judul kolom untuk mengurutkan, atau cari user/IP/perangkat.</div>
+<div class="filters">{filters}</div>{search}{sortbar}{hint}"""
+    return layout("Semua log", head + table + nav, refresh=0, csrf=csrf, user=user)
 
 
 def device_page(dev, rows, counts, flt: str, hours: int, page: int, total: int,
-                csrf: str) -> str:
+                csrf: str, user: str, q: str = "", sort: str = "ts",
+                order: str = "desc") -> str:
+    base = f"/device/{dev['id']}"
+    params = {"dir": flt, "hours": hours, "q": q}
+
     def f_link(label, key, val):
         on = " on" if (key == "dir" and flt == val) or (key == "hours" and hours == val) else ""
-        other_dir = "" if key == "hours" else f"&dir={flt}"
-        q = f"/device/{dev['id']}?{key}={val}{other_dir}"
-        return f"<a class='{on.strip()}' href='{q}'>{label}</a>"
+        p = dict(params)
+        p[key] = val
+        return f"<a class='{on.strip()}' href='{base}?{_qs(**p)}'>{label}</a>"
 
     filters = (f_link("Semua", "dir", "all") + f_link("Masuk", "dir", "in") +
                f_link("Keluar", "dir", "out") + f_link("Gagal", "dir", "fail") +
                f_link("24 jam", "hours", 24) + f_link("7 hari", "hours", 168) +
                f_link("30 hari", "hours", 720))
+    search = (f"<form class='searchbar' method='get' action='{base}'>"
+              f"<input type='hidden' name='dir' value='{esc(flt)}'>"
+              f"<input type='hidden' name='hours' value='{hours}'>"
+              f"<input type='search' name='q' value='{esc(q)}' maxlength='80' "
+              f"placeholder='Cari user, IP sumber, atau via (ssh/api/winbox)'>"
+              f"<button type='submit'>Cari</button></form>")
     if rows:
         body = "".join(
             f"<tr><td class='mono' data-label='Waktu'>{esc(fmt_ts(r['ts'], full=True))}</td>"
             f"<td data-label='Arah'><span class='badge {ACTION_CLASS[r['action']]}'>"
             f"{ACTION_LABEL[r['action']]}</span></td>"
-            f"<td data-label='User'>{esc(r['user'])}</td>"
+            f"<td data-label='User'>{esc(r['user'] or '-')}</td>"
             f"<td class='mono' data-label='IP'>{esc(r['src'] or '-')}</td>"
             f"<td data-label='Via'>{esc(r['method'])}</td></tr>" for r in rows)
-        table = f"<div class='tw'><table class='mobile-cards'><thead><tr><th>Waktu</th>" \
-                f"<th>Arah</th><th>User</th><th>IP</th><th>Via</th></tr></thead>" \
-                f"<tbody>{body}</tbody></table></div>"
+        table = f"<div class='tw'><table class='mobile-cards'><thead><tr>" \
+                f"{_th('Waktu', 'ts', sort, order, base, params)}" \
+                f"{_th('Arah', 'action', sort, order, base, params)}" \
+                f"{_th('User', 'user', sort, order, base, params)}" \
+                f"{_th('IP', 'src', sort, order, base, params)}" \
+                f"{_th('Via', 'method', sort, order, base, params)}" \
+                f"</tr></thead><tbody>{body}</tbody></table></div>"
     else:
-        table = "<div class='empty'>Tidak ada data untuk filter ini.</div>"
+        table = ("<div class='empty'>Tidak ada data untuk filter/pencarian ini.</div>")
 
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     nav = ""
     if pages > 1:
-        prev = (f"<a href='/device/{dev['id']}?dir={flt}&hours={hours}&page={page - 1}'>"
-                f"&laquo; sebelumnya</a>" if page > 1 else "<span class='dim'>&laquo; sebelumnya</span>")
-        nxt = (f"<a href='/device/{dev['id']}?dir={flt}&hours={hours}&page={page + 1}'>"
-               f"berikutnya &raquo;</a>" if page < pages else
-               "<span class='dim'>berikutnya &raquo;</span>")
+        pp = dict(params, sort=sort, order=order)
+        prev = (f"<a href='{base}?{_qs(**dict(pp, page=page - 1))}'>&laquo; sebelumnya</a>"
+                if page > 1 else "<span class='dim'>&laquo; sebelumnya</span>")
+        nxt = (f"<a href='{base}?{_qs(**dict(pp, page=page + 1))}'>berikutnya &raquo;</a>"
+               if page < pages else "<span class='dim'>berikutnya &raquo;</span>")
         nav = f"<div class='filters'>{prev}<span class='dim'>hal {page}/{pages} · " \
               f"{total} baris</span>{nxt}</div>"
+    elif total:
+        nav = f"<div class='filters'><span class='dim'>{total} baris</span></div>"
+
+    hint = ""
+    if q:
+        hint = (f"<div class='note'>Hasil pencarian untuk <b>{esc(q)}</b> — "
+                f"<a href='{base}?{_qs(**params)}'>hapus pencarian</a></div>")
+    sortbar = _sort_bar(base, params, sort, order,
+                        [("ts", "Waktu"), ("action", "Arah"), ("user", "User"),
+                         ("src", "IP"), ("method", "Via")])
 
     head = f"""<h1>{esc(dev['identity'])}</h1>
 <div class="cards">
@@ -745,7 +960,8 @@ def device_page(dev, rows, counts, flt: str, hours: int, page: int, total: int,
 <div class="dim">Terakhir terlihat {esc(ago(dev['last_seen']))} ·
 terdaftar {esc(fmt_ts(dev['created_at'], full=True))}</div>"""
     return layout(dev["identity"], head + "<h2>Riwayat akses</h2><div class='filters'>" +
-                  filters + "</div>" + table + nav, refresh=60, csrf=csrf)
+                  filters + "</div>" + search + sortbar + hint + table + nav, refresh=60,
+                  csrf=csrf, user=user)
 
 
 def account_page(user, csrf, msg="", err="") -> str:
@@ -986,6 +1202,8 @@ class App(BaseHTTPRequestHandler):
             return
         if path == "/":
             self._render_dashboard()
+        elif path == "/logs":
+            self._render_logs(query)
         elif path == "/failures":
             self._render_failures(query)
         elif path.startswith("/device/"):
@@ -1030,6 +1248,50 @@ class App(BaseHTTPRequestHandler):
         }
         self._html(200, dashboard(latest, devices, stats))
 
+    def _render_logs(self, query: dict):
+        c = conn()
+        try:
+            hours = int(query.get("hours", ["24"])[0])
+        except ValueError:
+            hours = 24
+        hours = hours if hours in (24, 168, 720) else 24
+        flt = (query.get("dir", ["all"])[0] or "all").lower()
+        if flt not in ("all", "in", "out", "fail"):
+            flt = "all"
+        try:
+            page = max(1, int(query.get("page", ["1"])[0]))
+        except ValueError:
+            page = 1
+        q = (query.get("q", [""])[0] or "").strip()[:80]
+        sort, order, sort_col = _sort_cols(query, {"ts": "e.ts", "device": "d.identity",
+                                                   "action": "e.action", "user": "e.user",
+                                                   "src": "e.src", "method": "e.method"})
+
+        since = int(time.time()) - hours * 3600
+        where = "e.ts>=?"
+        args: list = [since]
+        if flt != "all":
+            where += " AND e.action=?"
+            args.append(flt)
+        clause, cargs = _search_clause(q, ["d.identity", "e.user", "e.src", "e.method"])
+        where += clause
+        args += cargs
+        base_from = " FROM events e JOIN devices d ON d.id=e.dev_id"
+        total = c.execute(f"SELECT COUNT(*) n{base_from} WHERE {where}", args).fetchone()["n"]
+        rows = c.execute(
+            "SELECT e.ts, e.dev_id, e.user, e.src, e.method, e.action, d.identity"
+            f"{base_from} WHERE {where}"
+            f" ORDER BY {sort_col} {order.upper()}, e.id DESC LIMIT ? OFFSET ?",
+            args + [PAGE_SIZE, (page - 1) * PAGE_SIZE]).fetchall()
+        agg = c.execute(
+            "SELECT SUM(e.action='in') i, SUM(e.action='out') o, SUM(e.action='fail') f"
+            f"{base_from} WHERE {where}", args).fetchone()
+        stats = {"total": total, "in": agg["i"] or 0, "out": agg["o"] or 0,
+                 "fail": agg["f"] or 0}
+        self._html(200, logs_page(rows, hours, page, total, stats,
+                                  self.session()["csrf"], self.session()["username"],
+                                  flt=flt, q=q, sort=sort, order=order))
+
     def _render_failures(self, query: dict):
         c = conn()
         try:
@@ -1043,28 +1305,37 @@ class App(BaseHTTPRequestHandler):
             page = 1
 
         since = int(time.time()) - hours * 3600
+        q = (query.get("q", [""])[0] or "").strip()[:80]
+        sort, order, sort_col = _sort_cols(query, {"ts": "e.ts", "device": "d.identity",
+                                                   "user": "e.user", "src": "e.src",
+                                                   "method": "e.method"})
         where = "e.action='fail' AND e.ts>=?"
-        total = c.execute(f"SELECT COUNT(*) n FROM events e WHERE {where}",
-                          (since,)).fetchone()["n"]
+        args: list = [since]
+        clause, cargs = _search_clause(q, ["d.identity", "e.user", "e.src", "e.method"])
+        where += clause
+        args += cargs
+        joined = " FROM events e JOIN devices d ON d.id=e.dev_id"
+        total = c.execute(f"SELECT COUNT(*) n{joined} WHERE {where}",
+                          args).fetchone()["n"]
         rows = c.execute(
             "SELECT e.ts, e.dev_id, e.user, e.src, e.method, d.identity"
-            " FROM events e JOIN devices d ON d.id=e.dev_id"
-            f" WHERE {where} ORDER BY e.ts DESC, e.id DESC LIMIT ? OFFSET ?",
-            (since, PAGE_SIZE, (page - 1) * PAGE_SIZE)).fetchall()
+            f"{joined} WHERE {where}"
+            f" ORDER BY {sort_col} {order.upper()}, e.id DESC LIMIT ? OFFSET ?",
+            args + [PAGE_SIZE, (page - 1) * PAGE_SIZE]).fetchall()
         per_dev = c.execute(
-            "SELECT d.id, d.identity, COUNT(*) n FROM events e"
-            " JOIN devices d ON d.id=e.dev_id"
+            "SELECT d.id, d.identity, COUNT(*) n" + joined +
             f" WHERE {where} GROUP BY d.id ORDER BY n DESC LIMIT 12",
-            (since,)).fetchall()
-        n_dev = c.execute(f"SELECT COUNT(DISTINCT e.dev_id) n FROM events e WHERE {where}",
-                          (since,)).fetchone()["n"]
+            args).fetchall()
+        n_dev = c.execute(f"SELECT COUNT(DISTINCT e.dev_id) n{joined} WHERE {where}",
+                          args).fetchone()["n"]
         top_ip = c.execute(
-            f"SELECT e.src, COUNT(*) n FROM events e WHERE {where}"
+            f"SELECT e.src, COUNT(*) n{joined} WHERE {where}"
             " AND e.src IS NOT NULL AND e.src<>''"
-            " GROUP BY e.src ORDER BY n DESC LIMIT 1", (since,)).fetchone()
+            " GROUP BY e.src ORDER BY n DESC LIMIT 1", args).fetchone()
         stats = {"total": total, "devices": n_dev, "top_ip": top_ip}
         self._html(200, failures_page(rows, per_dev, hours, page, total, stats,
-                                      self.session()["csrf"]))
+                                      self.session()["csrf"], self.session()["username"],
+                                      q=q, sort=sort, order=order))
 
     def _render_device(self, dev_id: int, query: dict):
         c = conn()
@@ -1086,22 +1357,29 @@ class App(BaseHTTPRequestHandler):
             page = 1
 
         since = int(time.time()) - hours * 3600
+        q = (query.get("q", [""])[0] or "").strip()[:80]
+        sort, order, sort_col = _sort_cols(query, {"ts": "ts", "action": "action", "user": "user",
+                                                   "src": "src", "method": "method"})
         where = "dev_id=? AND ts>=?"
         args: list = [dev_id, since]
         if flt != "all":
             where += " AND action=?"
             args.append(flt)
+        clause, cargs = _search_clause(q, ["user", "src", "method"])
+        where += clause
+        args += cargs
         total = c.execute(f"SELECT COUNT(*) n FROM events WHERE {where}", args).fetchone()["n"]
         rows = c.execute(
             f"SELECT ts, user, src, method, action FROM events WHERE {where}"
-            " ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+            f" ORDER BY {sort_col} {order.upper()}, id DESC LIMIT ? OFFSET ?",
             args + [PAGE_SIZE, (page - 1) * PAGE_SIZE]).fetchall()
         counts = c.execute(
             "SELECT SUM(action='in') i, SUM(action='out') o, SUM(action='fail') f"
             " FROM events WHERE dev_id=?", (dev_id,)).fetchone()
         counts = {"in": counts["i"] or 0, "out": counts["o"] or 0, "fail": counts["f"] or 0}
         self._html(200, device_page(dev, rows, counts, flt, hours, page, total,
-                                    self.session()["csrf"]))
+                                    self.session()["csrf"], self.session()["username"],
+                                    q=q, sort=sort, order=order))
 
     def _origin_ok(self) -> bool:
         """Tolak POST lintas-origin (anti login-CSRF), selain itu biarkan header kosong."""
@@ -1252,6 +1530,43 @@ def cli_reset_password():
     return 0
 
 
+def cli_dedupe_noise():
+    """Rapikan log spam method berisik (default: api) yang sudah tersimpan.
+
+    Sisakan satu baris per jendela NOISY_DEDUPE_SECONDS per
+    (perangkat, aksi, method, user, IP). Aksi 'fail' tidak pernah disentuh.
+    """
+    init_db()
+    c = conn()
+    window = NOISY_DEDUPE_SECONDS or 900
+    if not NOISY_METHODS:
+        print("NOISY_METHODS kosong — tidak ada yang dirapikan")
+        return 0
+    marks = ",".join("?" * len(NOISY_METHODS))
+    rows = c.execute(
+        "SELECT id, ts, dev_id, action, method, COALESCE(user,'') user,"
+        " COALESCE(src,'') src FROM events"
+        f" WHERE lower(method) IN ({marks}) AND action IN ('in','out')"
+        " ORDER BY ts ASC, id ASC", list(NOISY_METHODS)).fetchall()
+    keep: dict = {}
+    drop: list = []
+    for r in rows:
+        key = (r["dev_id"], r["action"], r["method"], r["user"], r["src"])
+        prev = keep.get(key)
+        if prev is not None and r["ts"] - prev < window:
+            drop.append(r["id"])
+        else:
+            keep[key] = r["ts"]
+    for i in range(0, len(drop), 500):
+        batch = drop[i:i + 500]
+        c.execute("DELETE FROM events WHERE id IN (" + ",".join("?" * len(batch)) + ")",
+                  batch)
+    c.commit()
+    print(f"dedupe: {len(rows)} baris diperiksa, {len(drop)} dihapus "
+          f"(window {window}s, method {','.join(NOISY_METHODS)})")
+    return 0
+
+
 def serve():
     init_db()
     ensure_admin()
@@ -1266,4 +1581,6 @@ def serve():
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "reset-password":
         sys.exit(cli_reset_password())
+    if len(sys.argv) > 1 and sys.argv[1] == "dedupe-noise":
+        sys.exit(cli_dedupe_noise())
     serve()
