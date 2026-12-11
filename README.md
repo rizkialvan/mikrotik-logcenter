@@ -18,7 +18,7 @@ siapa, jam berapa, dari IP mana, lewat apa (ssh, api, winbox, web).
   `default-src 'none'`), murni CSS `:checked`.
 - **Anti-spam log API**: klien poller (API RouterOS) login/logout tiap beberapa detik dan
   membanjiri log. Ingest menyimpan maksimal satu baris `in`/`out` per metode per jendela
-  `NOISY_DEDUPE_SECONDS` (default 900 s) untuk metode di `NOISY_METHODS` (default `api`);
+  `NOISY_DEDUPE_SECONDS` (default 3600 s / 1 jam) untuk metode di `NOISY_METHODS` (default `api`);
   baris `fail` selalu disimpan. Untuk merapikan data lama:
   `docker compose exec logcenter python /app/app.py dedupe-noise`.
 

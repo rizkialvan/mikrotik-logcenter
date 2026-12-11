@@ -56,7 +56,7 @@ PAGE_SIZE = 50
 # Simpan paling banyak satu baris per jendela waktu per perangkat+user+IP+aksi.
 NOISY_METHODS = tuple(m.strip().lower()
                       for m in os.environ.get("NOISY_METHODS", "api").split(",") if m.strip())
-NOISY_DEDUPE_SECONDS = max(0, int(os.environ.get("NOISY_DEDUPE_SECONDS", "900")))
+NOISY_DEDUPE_SECONDS = max(0, int(os.environ.get("NOISY_DEDUPE_SECONDS", "3600")))
 
 
 def _cidrs(env_name: str, default: str):
